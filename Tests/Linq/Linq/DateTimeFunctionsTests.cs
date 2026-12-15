@@ -224,13 +224,16 @@ namespace Tests.Linq
 
 			// ClickHouse, PGSQL: session timezone used when set explicitly for connection
 			// MySql/MariaDB, YDB: returns UTC
-			// Oracle: Extract for TSTZ use UTC value
+			// Oracle used to belong here, because EXTRACT over a TIMESTAMP WITH TIME ZONE answers in UTC. Its
+			// components are now read through a cast to TIMESTAMP, which keeps the offset the value carries - so
+			// SYSTIMESTAMP's components are the server's local ones, the same shape every offset-preserving
+			// provider has.
 			var returnsUtc = context.IsAnyOf(
 				TestProvName.AllPostgreSQL,
 				TestProvName.AllClickHouse,
 				TestProvName.AllMySql,
-				TestProvName.AllOracle,
-				TestProvName.AllYdb);
+				TestProvName.AllYdb,
+				TestProvName.AllDuckDB);
 			var kind       = returnsUtc
 				? DateTimeKind.Utc
 				: DateTimeKind.Local;
@@ -240,7 +243,7 @@ namespace Tests.Linq
 
 			// Component check — what the server actually generated, no ADO.NET TZ coercion.
 			// Most providers return local time + local offset → components match local wall-clock.
-			// Postgres / ClickHouse / Ydb normalize to UTC internally → components are UTC.
+			// Postgres / ClickHouse / Ydb / DuckDB normalize to UTC internally → components are UTC.
 			var expectedParts = returnsUtc ? DateTime.UtcNow : DateTime.Now;
 
 			Assert.That(
@@ -254,8 +257,7 @@ namespace Tests.Linq
 				$"{now}, {row.Full}");
 
 			// Offset preserved on TZ-aware-non-normalized providers
-			// Oracle: see above
-			if ((returnsUtc && !context.IsAnyOf(TestProvName.AllOracle)) || context.IsAnyOf(TestProvName.AllDuckDB))
+			if (returnsUtc)
 				Assert.That(row.Full.Offset, Is.EqualTo(TimeSpan.Zero));
 			else
 				Assert.That(row.Full.Offset, Is.EqualTo(now.Offset));
@@ -822,6 +824,7 @@ namespace Tests.Linq
 		}
 
 		[Test]
+		[ThrowsCannotBeConverted(TestProvName.AllSqlServer2005)]
 		public void TimeOfDay1([DataSources(TestProvName.AllMySqlServer)] string context)
 		{
 			using var db = GetDataContext(context);
@@ -837,6 +840,24 @@ namespace Tests.Linq
 				AreEqual(
 					from t in Types select RoundMilliseconds(Sql.AsSql(t.DateTimeValue.TimeOfDay)),
 					from t in db.Types select RoundMilliseconds(Sql.AsSql(t.DateTimeValue.TimeOfDay)));
+		}
+
+		/// <summary>
+		/// The time of day is the reading's time alone, with no days. SQL Server 2005 has no <c>time</c> type and
+		/// answers it in .NET, which a projection allows.
+		/// </summary>
+		[Test]
+		[ActiveIssue(6493, Configuration = ProviderName.SqlCe, ErrorTypeName = "Shouldly.ShouldAssertException", ErrorMessage = "should be{0}10:00:00{1}but was")]
+		public void TimeOfDayOfAColumn([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			using var t  = SeedCoarse(db);
+
+			var timeOfDay = t
+				.Select(r => r.Value.TimeOfDay)
+				.Single();
+
+			timeOfDay.ShouldBe(CoarseValue.TimeOfDay);
 		}
 
 		#endregion
@@ -1168,6 +1189,34 @@ namespace Tests.Linq
 				.Count();
 
 			inList.ShouldBe(0);
+		}
+
+		/// <summary>
+		/// An Oracle <c>DATE</c> column declared through its <c>DbType</c> alone, so its mapping carries no
+		/// <c>DataType</c> that says it is a <c>DATE</c>.
+		/// </summary>
+		[Table]
+		sealed class DbTypeDateRow
+		{
+			[PrimaryKey]              public int      Id    { get; set; }
+			[Column(DbType = "date")] public DateTime Value { get; set; }
+		}
+
+		/// <summary>
+		/// Month arithmetic over such a column: the sub-second remainder ADD_MONTHS drops is read off the operand,
+		/// and the cast that reads it must not take the operand's <c>DbType</c> with it.
+		/// </summary>
+		[Test]
+		public void AddMonthsOverADbTypeDateColumn([IncludeDataSources(TestProvName.AllOracle)] string context)
+		{
+			using var db = GetDataContext(context);
+			using var t  = db.CreateLocalTable(new[] { new DbTypeDateRow { Id = 1, Value = new DateTime(2020, 1, 31, 12, 0, 0) } });
+
+			var shifted = t
+				.Select(r => Sql.AsSql(r.Value.AddMonths(1)))
+				.Single();
+
+			shifted.ShouldBe(new DateTime(2020, 2, 29, 12, 0, 0));
 		}
 
 		[Test]
@@ -1928,6 +1977,34 @@ namespace Tests.Linq
 			[PrimaryKey] public int Id { get; set; }
 
 			[Column(DataType = DataType.DateTime64)] public DateTime Value { get; set; }
+		}
+
+		/// <summary>
+		/// <c>Date</c> and the calendar shifts of a YDB <c>Datetime64</c> column, in a projection and in a filter. The
+		/// column splits into a 64-bit time structure, which only the 64-bit constructor takes.
+		/// </summary>
+		[Test]
+		public void YdbDateTime64DateAndCalendarShifts([IncludeDataSources(TestProvName.AllYdb)] string context)
+		{
+			using var db = GetDataContext(context);
+			using var t  = db.CreateLocalTable(new[] { new YdbDateTime64Row { Id = 1, Value = CoarseValue } });
+
+			var actual = t
+				.Select(r => new
+				{
+					Date  = Sql.AsSql(r.Value.Date),
+					Month = Sql.AsSql(r.Value.AddMonths(1)),
+					Year  = Sql.AsSql(r.Value.AddYears(-1)),
+				})
+				.Single();
+
+			var month = CoarseValue.AddMonths(1);
+			var count = t.Count(r => r.Value.Date == CoarseValue.Date && r.Value.AddMonths(1) == month);
+
+			actual.Date.ShouldBe(CoarseValue.Date);
+			actual.Month.ShouldBe(month);
+			actual.Year.ShouldBe(CoarseValue.AddYears(-1));
+			count.ShouldBe(1);
 		}
 
 		/// <summary>
@@ -2897,8 +2974,8 @@ namespace Tests.Linq
 				});
 		}
 
-		[Test]
-		public void Issue1615Test([DataSources] string context)
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/1615")]
+		public void DateAddDayWithCapturedDatePart([DataSources] string context)
 		{
 			using var db = GetDataContext(context);
 
@@ -2909,27 +2986,27 @@ namespace Tests.Linq
 		}
 
 		[Table]
-		sealed class Issue2950Table
+		sealed class TimeSpanHoursTable
 		{
 			[PrimaryKey] public int Id { get; set; }
 			[Column(DataType = DataType.Date)] public DateTime? Date { get; set; }
 			[Column(DataType = DataType.Time)] public TimeSpan? Time { get; set; }
 
-			public static readonly Issue2950Table[] Data =
+			public static readonly TimeSpanHoursTable[] Data =
 			[
-				new Issue2950Table() { Id = 1 },
-				new Issue2950Table() { Id = 2, Date = TestData.Date },
-				new Issue2950Table() { Id = 3, Date = TestData.Date, Time = TestData.TimeOfDay },
+				new TimeSpanHoursTable() { Id = 1 },
+				new TimeSpanHoursTable() { Id = 2, Date = TestData.Date },
+				new TimeSpanHoursTable() { Id = 3, Date = TestData.Date, Time = TestData.TimeOfDay },
 			];
 		}
 
 		[ActiveIssue(2950, ErrorTypeName = "LinqToDB.LinqToDBException", ErrorMessage = "The LINQ expression 'x.Time.Value.Hours' could not be converted to SQL.",
 			Details = "the Hours component of a TimeSpan is not translated on PostgreSQL - #2950's subject.")]
 		[Test(Description = "https://github.com/linq2db/linq2db/issues/2950")]
-		public void Issue2950Test([IncludeDataSources(true, TestProvName.AllPostgreSQL)] string context)
+		public void TimeSpanHoursComponent([IncludeDataSources(true, TestProvName.AllPostgreSQL)] string context)
 		{
 			using var db = GetDataContext(context);
-			using var tb = db.CreateLocalTable(Issue2950Table.Data);
+			using var tb = db.CreateLocalTable(TimeSpanHoursTable.Data);
 
 			var query = from x in tb
 						where x.Time!.Value.Hours >= 0
@@ -3145,6 +3222,154 @@ namespace Tests.Linq
 			result[0].Time.ShouldNotBeNull();
 			result[0].Time!.Value.TotalHours.ShouldBeInRange(1.9, 2.1);
 			result[1].Time.ShouldBeNull();
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/1982")]
+		[ThrowsCannotBeConverted(TestProvName.AllSqlServer2005)]
+		public void TimeOfDayComparedToTimeSpanColumn([IncludeDataSources(TestProvName.AllSqlServer, TestProvName.AllClickHouse)] string context)
+		{
+			using (var db = GetDataContext(context))
+			using (db.CreateLocalTable<TimeOfDayTable>())
+			{
+				db.GetTable<TimeOfDayTable>()
+					.Where(_ => _.Time < _.DateTime.TimeOfDay)
+					.Any();
+			}
+		}
+
+		public class TimeOfDayTable
+		{
+			[Column(Configuration = ProviderName.ClickHouse, DataType = DataType.Int64)]
+			public TimeSpan Time { get; set; }
+
+			public DateTime DateTime { get; set; }
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/3840")]
+		public void DateAddMillisecondsFromTimeSpanProperties([IncludeDataSources(true, TestProvName.AllSqlServer2008Plus)] string configuration)
+		{
+			using var db = GetDataContext(
+				configuration,
+				new FluentMappingBuilder()
+					.Entity<NotificationSchedule>()
+						.HasTableName("Common_Topology_Locations")
+						.Property(e => e.StartDateTime)
+						.Property(e => e.PreNotification)
+							.HasDataType(DataType.Int64)
+						.Property(e => e.PreNotification2)
+						.Property(e => e.PreNotification3)
+						.Property(e => e.StrField)
+					.Build()
+					.MappingSchema);
+			using var tbl = db.CreateLocalTable(new[]
+			{
+				new NotificationSchedule
+				{
+					StartDateTime    = TestData.DateTimeUtc,
+					PreNotification  = TimeSpan.FromSeconds(2000),
+					PreNotification2 = TimeSpan.FromSeconds(2000),
+					PreNotification3 = TimeSpan.FromSeconds(2000),
+					StrField         = TestData.Date,
+				}
+			});
+
+			var qry =
+				from t in db.GetTable<NotificationSchedule>()
+				select new
+				{
+					StartDateTime         = t.StartDateTime,
+					PreNotification       = t.PreNotification,
+					NotificationDateTime  = Sql.DateAdd(Sql.DateParts.Millisecond, -1 * t.PreNotification!.Value.Milliseconds, t.StartDateTime),
+					NotificationDateTime2 = Sql.DateAdd(Sql.DateParts.Millisecond, -1 * t.PreNotification2!.Value.Milliseconds, t.StartDateTime),
+					NotificationDateTime3 = Sql.DateAdd(Sql.DateParts.Millisecond, -1 * t.PreNotification3.Milliseconds, t.StartDateTime),
+					t.StrField!.Value.Day
+				};
+
+			_ = qry.ToList();
+		}
+
+		public class NotificationSchedule
+		{
+			public virtual DateTime? StartDateTime    { get; set; }
+			public virtual TimeSpan? PreNotification  { get; set; }
+			public virtual TimeSpan? PreNotification2 { get; set; }
+			public virtual TimeSpan  PreNotification3 { get; set; }
+			public virtual DateTime? StrField         { get; set; }
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void YearModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Year % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Year % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void MonthModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Month % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Month % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void DayOfYearModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.DayOfYear % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.DayOfYear % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void DayModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Day % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Day % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void HourModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Hour % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Hour % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void MinuteModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Minute % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Minute % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void SecondModuloInAsSql([DataSources] string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Second % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Second % 7));
+		}
+
+		[Test(Description = "https://github.com/linq2db/linq2db/issues/882")]
+		public void MillisecondModuloInAsSql([DataSources(
+				TestProvName.AllInformix, TestProvName.AllNativeAccess,
+				TestProvName.AllSapHana, TestProvName.AllMySql)]
+			string context)
+		{
+			using var db = GetDataContext(context);
+			AreEqual(
+				from t in Types select t.DateTimeValue.Millisecond % 7,
+				from t in db.Types select Sql.AsSql(t.DateTimeValue.Millisecond % 7));
 		}
 	}
 }
